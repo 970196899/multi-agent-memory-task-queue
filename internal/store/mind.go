@@ -34,9 +34,12 @@ const (
 	actDecay  = 0.5
 )
 
-var defaultStopTags = []string{"InfoCollector", "每日沉思", "新旧联想", "假设", "规律", "记忆修正", "假设复盘", "关注方向", "watchdog"}
+var defaultStopTags = []string{"InfoCollector", "每日沉思", "新旧联想", "新连接", "追踪线", "假设", "规律", "记忆修正", "假设复盘",
+	"关注方向", "watchdog", "我们的判断", "发布记录", "公众号文章", "B站视频", "线索",
+	"人物画像", "人物承诺", "人物预判"}
 
 var sysTagRe = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*-\d+$`) // ic-event-123 这类机器编号
+var nsTagRe = regexp.MustCompile(`^[^:：\s]{1,8}[:：]`)             // 层:检索、来源:github 这类「分类:值」的结构标签
 
 type mindState struct {
 	mu      sync.Mutex
@@ -75,7 +78,7 @@ func (s *Store) initMind() error {
 
 func (s *Store) sysTag(t string) bool {
 	lt := strings.ToLower(t)
-	return s.mind.stop[lt] || sysTagRe.MatchString(lt)
+	return s.mind.stop[lt] || sysTagRe.MatchString(lt) || nsTagRe.MatchString(lt)
 }
 
 func (s *Store) useTags(tags []string, w float64, at time.Time) {
@@ -235,10 +238,11 @@ func (s *Store) Mind(limit int) (*MindResult, error) {
 		if s.sysTag(t) {
 			continue
 		}
-		k := strings.ToLower(t)
+		c := s.canon(t) // 同义词组合并成一个：「降价」「价格回落」的热度加在一起
+		k := strings.ToLower(c)
 		g := by[k]
 		if g == nil {
-			g = &agg{name: t}
+			g = &agg{name: c}
 			by[k] = g
 		}
 		age := float64(today - day)
@@ -256,11 +260,15 @@ func (s *Store) Mind(limit int) (*MindResult, error) {
 	df, n := s.tagDF()
 	res := &MindResult{Tags: []MindTag{}, Background: []MindTag{}, Entries: n}
 	var all []MindTag
-	for k, g := range by {
+	for _, g := range by {
 		if g.a <= 0 {
 			continue
 		}
-		mt := MindTag{Tag: g.name, Activation: round3(math.Log(g.a)), Uses7: g.r7, UsesPrev: g.prev28, Docs: df[k]}
+		docs := 0
+		for _, m := range s.members(g.name) {
+			docs += df[strings.ToLower(m)]
+		}
+		mt := MindTag{Tag: g.name, Activation: round3(math.Log(g.a)), Uses7: g.r7, UsesPrev: g.prev28, Docs: docs}
 		weekly := g.prev28 / 4
 		switch {
 		case g.prev28 == 0 && g.r7 > 0:
@@ -314,15 +322,23 @@ func (s *Store) Mind(limit int) (*MindResult, error) {
 
 func (s *Store) recentByTag(tag string, n int) []Brief {
 	var out []Brief
-	rows, err := s.db.Query(`SELECT e.id, e.kind, e.topic FROM entry_tags t JOIN entries e ON e.id=t.eid
-		WHERE t.tag=? AND e.superseded_by IS NULL AND e.valid_to IS NULL ORDER BY e.created_epoch DESC LIMIT ?`, tag, n)
+	ms := s.members(tag)
+	args := make([]any, 0, len(ms)+1)
+	for _, m := range ms {
+		args = append(args, m)
+	}
+	args = append(args, n)
+	rows, err := s.db.Query(`SELECT DISTINCT e.id, e.kind, e.topic, e.created_epoch FROM entry_tags t JOIN entries e ON e.id=t.eid
+		WHERE t.tag IN (`+strings.TrimSuffix(strings.Repeat("?,", len(ms)), ",")+`) AND e.superseded_by IS NULL AND e.valid_to IS NULL
+		ORDER BY e.created_epoch DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var b Brief
-		rows.Scan(&b.ID, &b.Kind, &b.Topic)
+		var ce int64
+		rows.Scan(&b.ID, &b.Kind, &b.Topic, &ce)
 		out = append(out, b)
 	}
 	return out

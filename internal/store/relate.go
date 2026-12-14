@@ -36,18 +36,32 @@ func (s *Store) Relate(id int64, limit int) ([]Related, []string, error) {
 		}
 		defer rows.Close()
 		var out []string
+		seen := map[string]bool{}
 		for rows.Next() {
 			var t string
 			rows.Scan(&t)
-			out = append(out, t)
+			c := s.canon(t) // 同义词组归一：「降价」「价格回落」算同一个标签
+			if !seen[strings.ToLower(c)] {
+				seen[strings.ToLower(c)] = true
+				out = append(out, c)
+			}
 		}
 		return out
+	}
+	inArgs := func(tag string) (string, []any) {
+		ms := s.members(tag)
+		args := make([]any, len(ms))
+		for i, m := range ms {
+			args[i] = m
+		}
+		return strings.TrimSuffix(strings.Repeat("?,", len(ms)), ","), args
 	}
 	idf := func(tag string) float64 {
 		k := strings.ToLower(tag)
 		n, ok := df[k]
 		if !ok {
-			s.db.QueryRow(`SELECT count(*) FROM entry_tags WHERE tag=?`, tag).Scan(&n)
+			ph, args := inArgs(tag)
+			s.db.QueryRow(`SELECT count(DISTINCT eid) FROM entry_tags WHERE tag IN (`+ph+`)`, args...).Scan(&n)
 			df[k] = n
 		}
 		if n <= 1 {
@@ -80,8 +94,9 @@ func (s *Store) Relate(id int64, limit int) ([]Related, []string, error) {
 				hubs = append(hubs, tg)
 				continue
 			}
-			for _, eid := range s.ids(`SELECT t.eid FROM entry_tags t JOIN entries e ON e.id=t.eid
-				WHERE t.tag=? AND e.superseded_by IS NULL AND (e.valid_to IS NULL OR e.valid_to > strftime('%s','now'))`, tg) {
+			ph, args := inArgs(tg)
+			for _, eid := range s.ids(`SELECT DISTINCT t.eid FROM entry_tags t JOIN entries e ON e.id=t.eid
+				WHERE t.tag IN (`+ph+`) AND e.superseded_by IS NULL AND (e.valid_to IS NULL OR e.valid_to > strftime('%s','now'))`, args...) {
 				if eid == id {
 					continue
 				}

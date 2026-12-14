@@ -9,3 +9,11 @@ go test -tags sqlite_fts5 ./...
 go build -trimpath -tags "sqlite_fts5 sqlite_omit_load_extension netgo osusergo" \
   -ldflags "-s -w -X main.version=$VER -extldflags -static" -o bin/l5 ./cmd/l5
 echo "bin/l5 $VER"
+
+# 给各平台智能体客户端用的 MCP 桥：不依赖 SQLite，纯 Go 交叉编译
+for t in windows/amd64 darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
+  os=${t%/*}; arch=${t#*/}; ext=""; [ "$os" = windows ] && ext=.exe
+  CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=$VER" \
+    -o "bin/l5mcp-$os-$arch$ext" ./cmd/l5mcp
+done
+echo "bin/l5mcp-* $VER"

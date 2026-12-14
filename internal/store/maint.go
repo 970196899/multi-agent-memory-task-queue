@@ -195,7 +195,7 @@ func (s *Store) Repair() (int, error) {
 		return 0, err
 	}
 	defer tx.Rollback()
-	for _, q := range []string{`DELETE FROM fts_bi`, `DELETE FROM fts_tri`, `DELETE FROM fts_imp`, `DELETE FROM entry_tags`} {
+	for _, q := range []string{`DELETE FROM fts_bi`, `DELETE FROM fts_tri`, `DELETE FROM fts_imp`, `DELETE FROM entry_tags`, `DELETE FROM entry_facets`} {
 		if _, err := tx.Exec(q); err != nil {
 			return 0, err
 		}

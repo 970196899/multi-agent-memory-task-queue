@@ -85,7 +85,7 @@ func (s *Store) retag(id int64, tags []string) error {
 		}
 	}
 	for _, q := range []string{`DELETE FROM fts_bi WHERE rowid=?`, `DELETE FROM fts_tri WHERE rowid=?`, `DELETE FROM fts_imp WHERE rowid=?`,
-		`DELETE FROM entry_tags WHERE eid=?`} {
+		`DELETE FROM entry_tags WHERE eid=?`, `DELETE FROM entry_facets WHERE eid=?`} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return err
 		}
@@ -301,7 +301,7 @@ func indexEntry(tx *sql.Tx, id int64, kind, topic, body string, tags []string) e
 			return err
 		}
 	}
-	return nil
+	return indexFacets(tx, id, topic, body)
 }
 
 func supersedeTx(tx *sql.Tx, olds []int64, newID int64, t time.Time) ([]int64, error) {
@@ -384,6 +384,7 @@ func (s *Store) Verify(id int64, by, note string) (*Entry, error) {
 		return nil, err
 	}
 	s.bump()
+	s.refreshMetas(id) // 检索要按「已核实」筛选 / 排序
 	s.useEntries([]int64{id}, useVerify)
 	return s.Get(id)
 }
@@ -505,10 +506,23 @@ func (s *Store) History(id int64, topic string) ([]*Entry, error) {
 		}
 		return out, nil
 	}
-	rows, err := s.db.Query(`SELECT `+entryCols+` FROM entries WHERE topic >= ? AND topic < ? ORDER BY created_epoch, id LIMIT 500`,
-		topic, topic+"\U0010ffff")
+	out, _, err := s.TopicHistory(topic, 0, 500)
+	return out, err
+}
+
+// TopicHistory 某主题（前缀）下的全部（含已取代），按编号从小到大翻页：next 不为 0 就还有，下一页传 after=next。
+func (s *Store) TopicHistory(topic string, after int64, limit int) ([]*Entry, int64, error) {
+	if limit <= 0 {
+		limit = 500
+	}
+	if limit > 5000 {
+		limit = 5000
+	}
+	var out []*Entry
+	rows, err := s.db.Query(`SELECT `+entryCols+` FROM entries WHERE topic >= ? AND topic < ? AND id > ? ORDER BY id LIMIT ?`,
+		topic, topic+"\U0010ffff", after, limit+1)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -516,5 +530,10 @@ func (s *Store) History(id int64, topic string) ([]*Entry, error) {
 			out = append(out, e)
 		}
 	}
-	return out, rows.Err()
+	var next int64
+	if len(out) > limit {
+		out = out[:limit]
+		next = out[limit-1].ID
+	}
+	return out, next, rows.Err()
 }

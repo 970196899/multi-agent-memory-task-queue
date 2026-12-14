@@ -33,7 +33,7 @@ func (s *Store) loadAliases() error {
 	s.aliasMu.Lock()
 	s.aliasOf, s.aliasGroups = byName, groups
 	s.aliasMu.Unlock()
-	return nil
+	return s.loadTagLinks() // 标签关系按组名归一，组变了要重算
 }
 
 // Expand 返回一个词的所有写法（含它自己）；不在任何组里就只有它自己。

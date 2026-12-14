@@ -100,6 +100,19 @@ The daily patrol report includes the top of mind and new links. InfoCollector's 
 coincidence, the same thing, or a new relationship; a new relationship becomes a conclusion that goes through self-check and
 is written back with `cites`.
 
+## For AI agents (Claude, GPT, DeepSeek, …)
+
+One memory shared by every agent. Three ways in, all backed by the same 10 `memory_*` tools (search, get, add, supersede,
+verify, retract, relate, …); usage guidance ("when to search, when to write") is delivered to the model on connect:
+
+- **MCP**: remote `http://<server>:9110/api/mcp`, or the local bridge `l5mcp` (Windows / macOS / Linux builds in `bin/`).
+  Works with Claude Desktop, Claude Code, Cursor, Codex CLI, Cherry Studio and other MCP clients
+- **Function calling**: `GET /api/tools.json` for tool definitions, `POST /api/tool/<name>` to execute. Works with GPT, DeepSeek,
+  Qwen, Kimi, Ollama and the Claude API; Python adapter `clients/python/l5tools.py`, example `examples/chat_with_memory.py`
+- **OpenAPI**: `GET /api/openapi.json` for GPTs Actions, Dify, Coze
+
+Client-by-client setup, auth and caveats: [docs/AGENTS.md](docs/AGENTS.md) (Chinese).
+
 ## Integration
 
 ### CLI (local or remote)
@@ -196,6 +209,7 @@ On Windows, run `deploy\deploy-158.bat`: it packs `bin/l5` and `deploy/`, upload
 
 | Variable | Default | Meaning |
 |---|---|---|
+| L5_E5_KEY | empty | client: E5 API key sent when going through the 158 Nginx |
 | L5_TOKEN | empty (the deploy script generates one) | HTTP write token; not needed over the socket; empty = no check |
 | L5_DATA / L5_DB | /srv/e5-data/l5mem / l5.db in the data dir | data dir (reports, backups, usage logs) and database |
 | L5_SOCKET / L5_HTTP | /run/l5mem/l5.sock / 127.0.0.1:19110 | listen addresses (empty string = disabled) |
@@ -212,12 +226,15 @@ On Windows, run `deploy\deploy-158.bat`: it packs `bin/l5` and `deploy/`, upload
 ## Layout
 
 ```
-cmd/l5/            server + CLI
+cmd/l5/            server + CLI (including `l5 mcp`)
+cmd/l5mcp/         MCP bridge for agent clients on any platform (no SQLite, cross-compiled)
+internal/agent/    agent tool catalog, MCP protocol, OpenAI / OpenAPI formats
 cmd/l5bench/       benchmark (go run -tags sqlite_fts5 ./cmd/l5bench -sizes 1000,10000,50000)
 internal/store/    storage, indexes, search, lifecycle, aliases, export/import
 internal/server/   HTTP / socket API, daily patrol and backup, web UI
 internal/client/   Go client
-clients/python/    Python client (standard library only)
+clients/python/    Python client and function-calling adapter l5tools (standard library only)
+examples/          chat bot with memory (OpenAI-compatible API)
 deploy/            deploy scripts, systemd, Nginx, alias list
 docs/              design notes, reflection method (Chinese)
 ```

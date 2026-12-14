@@ -79,6 +79,9 @@ type Store struct {
 	aliasOf     map[string]string
 	aliasGroups map[string][]string
 	mind        *mindState // 标签激活度、共现（心头 / 新连接）
+	// 标签之间的关系（近似、上下位、组成、因果、对立）：组名小写 → 边
+	linkMu sync.RWMutex
+	links  map[string][]TagEdge
 }
 
 func Open(path string, usageDir string) (*Store, error) {
@@ -109,9 +112,17 @@ func Open(path string, usageDir string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := s.loadTagLinks(); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err := s.initMind(); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if err := s.backfillFacets(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("补算量级标签失败：%w", err)
 	}
 	return s, nil
 }
@@ -171,6 +182,12 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(aliasSchema); err != nil {
 		return fmt.Errorf("建同义词表失败：%w", err)
 	}
+	if _, err := s.db.Exec(facetSchema + tagLinkSchema); err != nil {
+		return fmt.Errorf("建量级/标签关系表失败：%w", err)
+	}
+	if err := s.migrateTasks(); err != nil {
+		return fmt.Errorf("建任务表失败：%w", err)
+	}
 	// 主题索引带上时间（覆盖索引：主题前缀检索不用回表）；老的单列索引删掉
 	s.db.Exec(`DROP INDEX IF EXISTS ix_entries_topic`)
 	// 重要类型的小索引（v2 新增）：老库第一次打开时从主索引补齐
@@ -224,14 +241,16 @@ func (s *Store) bump() { s.gen.Add(1); s.cache.purge() }
 
 // ---------------- 常驻内存的轻量元数据 ----------------
 
-const metaCols = `id,kind,topic,created_epoch,volatility,use_count,superseded_by IS NULL,COALESCE(valid_to,0)`
+const metaCols = `id,kind,topic,created_epoch,volatility,use_count,superseded_by IS NULL,COALESCE(valid_to,0),verified,COALESCE(caller,'')`
 
 func scanMeta(sc interface{ Scan(...any) error }) (*candMeta, error) {
 	m := &candMeta{}
-	var notSup int
-	err := sc.Scan(&m.id, &m.kind, &m.topic, &m.created, &m.volatility, &m.useCount, &notSup, &m.validTo)
+	var notSup, verified int
+	err := sc.Scan(&m.id, &m.kind, &m.topic, &m.created, &m.volatility, &m.useCount, &notSup, &m.validTo, &verified, &m.caller)
 	m.notSuperseded = notSup == 1
-	m.kind, m.volatility = intern(m.kind), intern(m.volatility) // 只有几种取值：共用一份字符串，百万条时省几十 MB
+	m.verified = verified == 1
+	// 只有几种取值：共用一份字符串，百万条时省几十 MB
+	m.kind, m.volatility, m.caller = intern(m.kind), intern(m.volatility), intern(m.caller)
 	return m, err
 }
 

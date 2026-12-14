@@ -44,7 +44,9 @@ l5 add "GPU 租赁价格" "H100 云上租赁跌到约 1.6 美元/小时" --super
 l5 history 1                           # 取代链：旧值都还在
 l5 due                                 # 到期该核对的
 l5 verify 2 --note "对照了三家云厂商的价格页"
-l5 relate 2                            # 联想：共享稀有标签的其他记忆（1~2 跳）
+l5 relate 2                            # 联想：共享稀有标签的其他记忆（1~2 跳，同义组算同一个标签）
+l5 wander 5090                         # 漫游：顺着思路发散联想（同标签、近似、上下位、因果、对立、价位/显存/参数量相近），见 docs/ASSOCIATION.md
+l5 link "RTX 5090" 显卡 is_a           # 标签关系：similar 近似 / is_a 是一种 / part_of 是一部分 / cause 导致 / opposite 对立
 ```
 
 ### 同义词组
@@ -78,6 +80,11 @@ l5 search 算力 --no-fold               # 关掉近似重复折叠
 l5 mind              # 最近最常被写进、被引用、被想起的话题（越近越重；大词单列「背景」；末尾两成名额留给升得最快的）
 l5 links             # 最近 7 天一起出现、以前从没一起出现过的两个话题（按「比偶然多了多少」排，大词排不上来）
 l5 links --days 14 --prior 1    # 放宽：14 天内，以前最多一起出现过 1 次
+l5 person 黄仁勋      # 人物画像：性格、行事规律、下一步预判、承诺和预判的结果、最近言行（英文名、别名都认）
+l5 persons           # 有画像的人物
+l5 quality           # 全库体检：标签少、无主题、正文太短、无出处、到期未核各多少条，谁写得薄
+l5 scan --issue 标签少 --all      # 全库翻页扫（--jsonl 每条一行 JSON；--writer、--tag、--max-tags 等筛选）
+l5 retag 123 --add 英伟达,出口管制  # 就地补标签（不产生新版本，留痕）；批量 --file 改动.jsonl
 l5 add "推论" "……" -k judgment --cites 12,15   # 这条是拿 #12、#15 推出来的：它们的话题算「被想起」一次
 ```
 
@@ -89,6 +96,19 @@ l5 add "推论" "……" -k judgment --cites 12,15   # 这条是拿 #12、#15 �
 每日巡检报告里也附上心头前几个和新连接。InfoCollector 的每日沉思会拿新连接逐对判断是巧合、同一件事还是新关系，
 新关系当成一条结论走自检、写回（写回时用 `cites` 标明依据）。
 
+## 给智能体用（Claude、GPT、DeepSeek……）
+
+一份记忆所有智能体共用。三种接法，背后是同一套 10 个 `memory_*` 工具（检索、读取、写入、取代、核对、撤回、联想……），
+连接时自动把「什么时候查、什么时候写」的使用说明带给模型：
+
+- **MCP**：远程 `http://<服务器>:9110/api/mcp`，或本机桥 `l5mcp`（`bin/` 里有 Windows / macOS / Linux 版）。
+  Claude Desktop、Claude Code、Cursor、Codex CLI、Cherry Studio 等直接配置
+- **函数调用**：`GET /api/tools.json` 拿工具定义、`POST /api/tool/<名字>` 执行。GPT、DeepSeek、通义、Kimi、Ollama、Claude API 都能用，
+  Python 适配 `clients/python/l5tools.py`，示例 `examples/chat_with_memory.py`
+- **OpenAPI**：`GET /api/openapi.json`，给 GPTs Actions、Dify、Coze 导入
+
+各客户端的配置、鉴权和注意事项见 [docs/AGENTS.md](docs/AGENTS.md)。
+
 ## 接入
 
 ### 命令行（本机或远程）
@@ -97,6 +117,7 @@ l5 add "推论" "……" -k judgment --cites 12,15   # 这条是拿 #12、#15 �
 
 ```bash
 export L5_URL=http://<服务器>:9110 L5_TOKEN=<写入令牌> L5_CALLER=研究员
+# 经 158 的 Nginx 时还要：L5_E5_KEY=<E5 的 API Key>
 ```
 
 `L5_CALLER` 写上调用方的名字，使用日报里能区分是谁在用。读操作不需要令牌，写入和维护需要。
@@ -131,6 +152,9 @@ for l in m.links(days=7):
 | search | q, limit, kind, tag, topic_prefix, since, until, history, explain, no_fold | 四路 RRF + 打分；返回 `expanded`（同义扩展）、`folded`（折叠条数） |
 | mind | limit | 心头：`tags`（activation、trend new/up/flat/down、近 7 天 / 之前 4 周使用量、explore、最近 3 条）、`background`（大词） |
 | links | days, min, prior, limit | 新连接：`links`（a、b、count、prior、pmi、score、entries） |
+| wander | q 或 id, steps, paths, greedy, seed, temp | 漫游：`paths`（每条 `steps`：id、topic、snippet、via{rel,label,from,to}；`line` 一行概括）、`skipped_hubs` |
+| tag_link（POST） | a, b, rel, unlink | 建 / 删标签关系 |
+| tag_links | tag, limit | 列标签关系 |
 | aliases | GET 列出；POST `{"names": [...]}` 建组 / 合并；POST `{"name": x}` 移出 | 同义词组 |
 | get / history / relate | id（history 也可 topic） | |
 | supersede / retract / verify / volatility | old,new / id,reason / id,note / id,volatility | |
@@ -182,6 +206,7 @@ Windows 上运行 `deploy\deploy-158.bat`，会打包 `bin/l5` 和 `deploy/`、�
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
+| L5_E5_KEY | 空 | 客户端：经 158 的 Nginx 访问时带的 E5 API Key |
 | L5_TOKEN | 空（部署脚本会生成） | HTTP 写入令牌；socket 不需要；空 = 不校验 |
 | L5_DATA / L5_DB | /srv/e5-data/l5mem / 数据目录下 l5.db | 数据目录（报告、备份、使用日志）和数据库 |
 | L5_SOCKET / L5_HTTP | /run/l5mem/l5.sock / 127.0.0.1:19110 | 监听地址（空字符串 = 不开） |
@@ -198,12 +223,15 @@ Windows 上运行 `deploy\deploy-158.bat`，会打包 `bin/l5` 和 `deploy/`、�
 ## 目录
 
 ```
-cmd/l5/            服务 + 命令行
+cmd/l5/            服务 + 命令行（含 l5 mcp）
+cmd/l5mcp/         给各平台智能体客户端用的 MCP 桥（不依赖 SQLite，交叉编译）
+internal/agent/    智能体工具清单、MCP 协议、OpenAI / OpenAPI 格式
 cmd/l5bench/       基准（go run -tags sqlite_fts5 ./cmd/l5bench -sizes 1000,10000,50000）
 internal/store/    存储、索引、检索、生命周期、同义词、导出导入
 internal/server/   HTTP / socket 接口、每日巡检与备份、网页
 internal/client/   Go 客户端
-clients/python/    Python 客户端（只用标准库）
+clients/python/    Python 客户端、函数调用适配 l5tools（只用标准库）
+examples/          带记忆的对话机器人示例（OpenAI 兼容接口）
 deploy/            部署脚本、systemd、Nginx、同义词表
 docs/              设计、思考沉淀法
 ```

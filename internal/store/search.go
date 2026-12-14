@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -25,6 +26,52 @@ type SearchOpts struct {
 	Since   int64  `json:"since"`   // 只要这个时间（unix 秒）之后写入的；0 = 不限
 	Until   int64  `json:"until"`   // 只要这个时间之前写入的
 	NoFold  bool   `json:"no_fold"` // 关掉近似重复折叠
+	// 以下 2026-12-07 为白泽「按话题查用户观点」新增，都是可选的
+	MinRel         float64  `json:"min_rel"`         // 相关度门槛（0-1，见 Hit.Relevance）；低于它的不返回，宁可空着
+	Verified       string   `json:"verified"`        // ""=不管；"only"=不要未核实的；"first"=已核实的排前面、未核实的排后面
+	Writers        []string `json:"writers"`         // 只要这些写入方写的（X-L5-Caller）
+	ExcludeWriters []string `json:"exclude_writers"` // 不要这些写入方写的
+	kinds          []string // Kind 解析后的类型列表（Kind 可以是逗号分隔的多个，或预设 opinion）
+}
+
+// KindPresets：一次查一组类型。opinion = 观点类（原则、决策、判断、教训），排除事实和备忘这类流水与新闻转述。
+var KindPresets = map[string][]string{
+	"opinion": {"principle", "decision", "judgment", "lesson"}, "观点": {"principle", "decision", "judgment", "lesson"},
+}
+
+// ParseKinds：kind 参数 → 类型列表。支持单个（judgment / 判断）、逗号分隔多个（principle,judgment）、预设（opinion / 观点）。
+func ParseKinds(s string) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	for _, part := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == '，' || r == '、' || r == ' ' || r == '|' }) {
+		ks := KindPresets[strings.ToLower(strings.TrimSpace(part))]
+		if ks == nil {
+			k, err := NormKind(part)
+			if err != nil {
+				return nil, err
+			}
+			ks = []string{k}
+		}
+		for _, k := range ks {
+			if !seen[k] {
+				seen[k] = true
+				out = append(out, k)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func splitList(xs []string) []string {
+	var out []string
+	for _, x := range xs {
+		for _, p := range strings.FieldsFunc(x, func(r rune) bool { return r == ',' || r == '，' || r == ' ' }) {
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 type Explain struct {
@@ -33,13 +80,17 @@ type Explain struct {
 	Rec      float64        `json:"recency"`
 	Imp      float64        `json:"importance"`
 	TagBoost float64        `json:"tag_boost"`
+	Rel      float64        `json:"relevance"`
 	Routes   map[string]int `json:"routes"` // 路名 → 在该路的名次（1 起）
 }
 
 type Hit struct {
 	*Entry
-	Score   float64  `json:"score"`
-	Explain *Explain `json:"explain,omitempty"`
+	Score float64 `json:"score"`
+	// Relevance：查询词有多少落在这条记忆里（按词的稀有程度加权，0-1；常见词如 AI 权重低，罕见词权重高）。
+	// 和 score 不同，它是绝对值，能跨查询比较、能当门槛；没有检索词（只按条件列）时不给。
+	Relevance float64  `json:"relevance,omitempty"`
+	Explain   *Explain `json:"explain,omitempty"`
 }
 
 type SearchResult struct {
@@ -64,6 +115,8 @@ type candMeta struct {
 	useCount      int
 	notSuperseded bool
 	validTo       int64
+	verified      bool
+	caller        string
 }
 
 func (m *candMeta) active(t int64) bool { return m.notSuperseded && (m.validTo == 0 || m.validTo > t) }
@@ -114,19 +167,25 @@ func (s *Store) Search(o SearchOpts) (*SearchResult, error) {
 		o.Limit = 200
 	}
 	if o.Kind != "" {
-		k, err := NormKind(o.Kind)
+		ks, err := ParseKinds(o.Kind)
 		if err != nil {
 			return nil, err
 		}
-		o.Kind = k
+		o.kinds = ks
+		o.Kind = strings.Join(ks, ",")
 	}
+	if o.Verified != "" && o.Verified != "only" && o.Verified != "first" {
+		return nil, fmt.Errorf("verified 只能是 only（不要未核实的）或 first（已核实的排前面）")
+	}
+	o.Writers, o.ExcludeWriters = splitList(o.Writers), splitList(o.ExcludeWriters)
 	key := ""
 	if !o.NoCache {
 		kb, _ := json.Marshal(struct {
 			SearchOpts
 			G uint64
 		}{SearchOpts{Q: o.Q, Limit: o.Limit, Kind: o.Kind, Tag: o.Tag, Topic: o.Topic, History: o.History, Explain: o.Explain,
-			Since: o.Since, Until: o.Until, NoFold: o.NoFold}, s.Generation()})
+			Since: o.Since, Until: o.Until, NoFold: o.NoFold, MinRel: o.MinRel, Verified: o.Verified, Writers: o.Writers,
+			ExcludeWriters: o.ExcludeWriters}, s.Generation()})
 		key = string(kb)
 		if v, ok := s.cache.get(key); ok {
 			r := *(v.(*SearchResult))
@@ -164,6 +223,7 @@ func (s *Store) search(o SearchOpts) (*SearchResult, error) {
 	defer mark("end")
 	pq := parseQuery(o.Q)
 	nowT := time.Now()
+	var termDF []int // 每个检索词命中多少条（-1 = 不参与）
 	res := &SearchResult{Hits: []Hit{}}
 	routes := map[string][]int64{}
 
@@ -173,8 +233,41 @@ func (s *Store) search(o SearchOpts) (*SearchResult, error) {
 		if until <= 0 {
 			until = 1 << 62
 		}
-		routes["recent"] = s.ids(`SELECT id FROM entries WHERE created_epoch >= ? AND created_epoch < ? ORDER BY created_epoch DESC LIMIT ?`,
-			o.Since, until, routeLimit*3)
+		// 筛选条件放进 SQL：只按标签 / 主题 / 类型列的时候，老记忆也能列出来（以前只在最新的一段里筛，老的永远翻不到）
+		q := `SELECT id FROM entries WHERE created_epoch >= ? AND created_epoch < ?`
+		args := []any{o.Since, until}
+		if o.Tag != "" {
+			q += ` AND id IN (SELECT eid FROM entry_tags WHERE tag = ?)`
+			args = append(args, strings.TrimPrefix(o.Tag, "#"))
+		}
+		if o.Topic != "" {
+			q += ` AND topic >= ? AND topic < ?`
+			args = append(args, o.Topic, o.Topic+"\U0010ffff")
+		}
+		if len(o.kinds) > 0 {
+			q += ` AND kind IN (?` + strings.Repeat(",?", len(o.kinds)-1) + `)`
+			for _, k := range o.kinds {
+				args = append(args, k)
+			}
+		}
+		if o.Verified == "only" {
+			q += ` AND verified = 1`
+		}
+		if len(o.Writers) > 0 {
+			q += ` AND caller IN (?` + strings.Repeat(",?", len(o.Writers)-1) + `)`
+			for _, w := range o.Writers {
+				args = append(args, w)
+			}
+		}
+		for _, w := range o.ExcludeWriters {
+			q += ` AND COALESCE(caller,'') != ?`
+			args = append(args, w)
+		}
+		if !o.History {
+			q += ` AND superseded_by IS NULL AND (valid_to IS NULL OR valid_to > ?)`
+			args = append(args, nowT.Unix())
+		}
+		routes["recent"] = s.ids(q+` ORDER BY created_epoch DESC LIMIT ?`, append(args, routeLimit*3)...)
 	} else {
 		// 各路并行跑（WAL 下读不互相阻塞）；延迟 ≈ 最慢的一路，而不是几路之和
 		var wg sync.WaitGroup
@@ -218,6 +311,36 @@ func (s *Store) search(o SearchOpts) (*SearchResult, error) {
 			}
 		}
 		biMatch := strings.Join(groups, " AND ")
+		// 多个词：任意一个词命中也算候选（「any」路）。以前只有全部词都命中才进全文候选，
+		// 白泽那种 6、7 个词的查询几乎永远凑不齐，结果只剩标签 / 主题两路的字面沾边
+		if len(groups) >= 2 {
+			anyMatch := strings.Join(groups, " OR ")
+			goRoute(func() { list, _ := s.ftsRoute("fts_bi", anyMatch); put("any", list) })
+			// 原则 / 决策 / 判断 / 教训另有小索引：在里面单独找一遍，免得被几千条新闻挤出前 300 名（查观点时尤其要紧）
+			goRoute(func() {
+				put("any_imp", s.ids(`SELECT rowid FROM fts_imp WHERE fts_imp MATCH ? ORDER BY bm25(fts_imp) LIMIT ?`, anyMatch, routeLimit))
+			})
+		}
+		// 每个词的稀有程度（命中多少条），算相关度的权重用；和 pq.Terms 一一对应
+		termDF = make([]int, len(pq.Terms))
+		for i, vs := range variants {
+			var ex []string
+			for k, v := range vs {
+				if e := termExpr(v, k == 0); e != "" {
+					ex = append(ex, e)
+				}
+			}
+			if len(ex) == 0 {
+				termDF[i] = -1 // 没法查（比如纯标点）：不参与相关度
+				continue
+			}
+			i, g := i, "("+strings.Join(ex, " OR ")+")"
+			goRoute(func() {
+				var n int
+				s.db.QueryRow(`SELECT count(*) FROM (SELECT 1 FROM fts_bi WHERE fts_bi MATCH ? LIMIT 5000)`, g).Scan(&n)
+				termDF[i] = n
+			})
+		}
 		// 2) 三元组表达式：≥3 字的词做子串精确匹配（同义写法都 ≥3 字才扩展，否则这个词交给二元组）
 		var tp []string
 		triCover := len(pq.Terms) > 0 // 每个词（含同义写法）都 ≥3 字：三元组一路就够了
@@ -285,12 +408,20 @@ func (s *Store) search(o SearchOpts) (*SearchResult, error) {
 		for _, vs := range variants {
 			allKeys = append(allKeys, vs...)
 		}
+		// 主题前缀只用够具体的写法：两个字母的西文词（AI、UI）当前缀会把 ai-vuln-panel 这种主题都带出来
+		var topicKeys []string
+		for _, k := range allKeys {
+			rs := []rune(strings.TrimSpace(k))
+			if len(rs) >= 3 || (len(rs) == 2 && isCJK(rs[0])) {
+				topicKeys = append(topicKeys, k)
+			}
+		}
 		// 3) 主题范围查（BINARY 范围，中文前缀也走索引）。前缀太泛时只看按主题排的前 1000 条再按时间排，不全表排序
 		goRoute(func() {
 			seen := map[int64]bool{}
 			var list []int64
 			done := map[string]bool{}
-			for _, k := range allKeys {
+			for _, k := range topicKeys {
 				if k == "" || done[k] {
 					continue
 				}
@@ -306,7 +437,14 @@ func (s *Store) search(o SearchOpts) (*SearchResult, error) {
 			seen := map[int64]bool{}
 			tried := map[string]bool{}
 			var list []int64
+			// 上位词下钻一层：查「显卡」也点查「RTX 5090」「RTX 4090」这些标了是一种显卡的（tag_links is_a）
+			keys := append([]string(nil), allKeys...)
 			for _, k := range allKeys {
+				for _, ch := range s.ChildrenOf(strings.TrimPrefix(strings.TrimSpace(k), "#")) {
+					keys = append(keys, s.members(ch)...)
+				}
+			}
+			for _, k := range keys {
 				k = strings.TrimPrefix(strings.TrimSpace(k), "#")
 				lk := strings.ToLower(k)
 				if k == "" || tried[lk] {
@@ -419,6 +557,9 @@ func (s *Store) search(o SearchOpts) (*SearchResult, error) {
 	mark("score1")
 	// 第二阶段：只给前 3n 算邻近度（原文连续出现才加分）
 	n2 := o.Limit * 3
+	if pq.Raw != "" && n2 < 60 {
+		n2 = 60 // 相关度要看正文才算得出：多看一些候选，免得字面分高、真正相关的排在 3n 之外
+	}
 	if n2 > len(all) {
 		n2 = len(all)
 	}
@@ -443,6 +584,7 @@ func (s *Store) search(o SearchOpts) (*SearchResult, error) {
 		rows.Close()
 	}
 	mark("load")
+	termW := termWeights(termDF, len(s.metas))
 	for i := range top {
 		e := full[top[i].m.id]
 		if e == nil {
@@ -450,10 +592,29 @@ func (s *Store) search(o SearchOpts) (*SearchResult, error) {
 		}
 		if pq.Raw != "" {
 			top[i].ex.Prox = proximity(pq, e, s.termVariants)
+			top[i].ex.Rel = relevance(pq, e, s.termVariants, termW)
 		}
 		top[i].sc += s.W.Prox * top[i].ex.Prox
+		if pq.Raw != "" {
+			// 相关度乘进总分：只沾一个常见词的（标签、主题字面沾边）不再因为新、因为类型重要就排第一
+			top[i].sc *= 0.4 + 0.6*top[i].ex.Rel
+		}
 	}
-	sort.Slice(top, func(i, j int) bool { return top[i].sc > top[j].sc })
+	if o.MinRel > 0 && pq.Raw != "" {
+		kept := top[:0]
+		for _, x := range top {
+			if x.ex.Rel >= o.MinRel {
+				kept = append(kept, x)
+			}
+		}
+		top = kept
+	}
+	sort.Slice(top, func(i, j int) bool {
+		if o.Verified == "first" && top[i].m.verified != top[j].m.verified {
+			return top[i].m.verified
+		}
+		return top[i].sc > top[j].sc
+	})
 	// 近似重复折叠：和排在前面的某条几乎一样（同一件事的不同版本、补录的同类事实）就挪到后面，
 	// 让有限的名额留给不同的信息。只挪不删：名额够就还在。
 	if !o.NoFold && len(top) > 1 {
@@ -500,9 +661,12 @@ func (s *Store) search(o SearchOpts) (*SearchResult, error) {
 		}
 		e.UseCount += pending[e.ID]
 		h := Hit{Entry: e, Score: round3(x.sc)}
+		if pq.Raw != "" {
+			h.Relevance = round3(x.ex.Rel)
+		}
 		if o.Explain {
 			ex := x.ex
-			ex.Lex, ex.Prox, ex.Rec, ex.Imp = round3(ex.Lex), round3(ex.Prox), round3(ex.Rec), round3(ex.Imp)
+			ex.Lex, ex.Prox, ex.Rec, ex.Imp, ex.Rel = round3(ex.Lex), round3(ex.Prox), round3(ex.Rec), round3(ex.Imp), round3(ex.Rel)
 			h.Explain = &ex
 		}
 		res.Hits = append(res.Hits, h)
@@ -556,7 +720,16 @@ func (s *Store) candMetas(ids []int64, o SearchOpts, t time.Time) ([]candMeta, e
 		if !o.History && !m.active(ts) {
 			continue
 		}
-		if o.Kind != "" && m.kind != o.Kind {
+		if len(o.kinds) > 0 && !containsStr(o.kinds, m.kind) {
+			continue
+		}
+		if o.Verified == "only" && !m.verified {
+			continue
+		}
+		if len(o.Writers) > 0 && !containsStr(o.Writers, m.caller) {
+			continue
+		}
+		if len(o.ExcludeWriters) > 0 && containsStr(o.ExcludeWriters, m.caller) {
 			continue
 		}
 		if (o.Since > 0 && m.created < o.Since) || (o.Until > 0 && m.created >= o.Until) {
@@ -597,6 +770,85 @@ func proximity(pq Query, e *Entry, variants func(string) []string) float64 {
 		return frac
 	}
 	return 0.6*frac + 0.4*whole
+}
+
+func containsStr(xs []string, x string) bool {
+	for _, v := range xs {
+		if v == x {
+			return true
+		}
+	}
+	return false
+}
+
+// termWeights：检索词的权重 = 稀有程度 ln(1 + N/(命中数+1))。
+// df < 0（没法查，比如纯标点）和 df == 0（库里一条都没有）都不参与相关度：
+// 后者没有任何条目能命中它，留在分母里只会把真正命中的条目一起压低。
+// 字面检索里“库里没有的词”本来就不提供任何信号——查询里混进一个新词（新模型、新产品名，
+// 恰恰是最该用的那类具体词）时，别的词明明命中也会被压到门槛以下、整次返回空。
+func termWeights(df []int, n int) []float64 {
+	w := make([]float64, len(df))
+	for i, d := range df {
+		if d <= 0 {
+			continue
+		}
+		w[i] = math.Log(1 + float64(n)/float64(d+1))
+	}
+	return w
+}
+
+// relevance：查询词（含同义写法）有多少落在这条记忆的主题、标签、正文里，按权重算占比，0-1。
+// 西文词按整词比（ai 不算命中 said），中文按子串。
+func relevance(pq Query, e *Entry, variants func(string) []string, w []float64) float64 {
+	if len(pq.Terms) == 0 {
+		return 0
+	}
+	text := strings.ToLower(e.Topic + "\n" + strings.Join(e.Tags, " ") + "\n" + e.Body)
+	var got, total float64
+	for i, t := range pq.Terms {
+		wt := 1.0
+		if i < len(w) {
+			wt = w[i]
+		}
+		if wt <= 0 {
+			continue
+		}
+		total += wt
+		for _, v := range variants(t) {
+			if containsTerm(text, strings.ToLower(strings.TrimSpace(v))) {
+				got += wt
+				break
+			}
+		}
+	}
+	if total == 0 {
+		return 0
+	}
+	return got / total
+}
+
+// containsTerm：中文子串；西文整词（前后不是字母数字）。
+func containsTerm(text, v string) bool {
+	if v == "" {
+		return false
+	}
+	rs := []rune(v)
+	if isCJK(rs[0]) {
+		return strings.Contains(text, v)
+	}
+	for from := 0; ; {
+		i := strings.Index(text[from:], v)
+		if i < 0 {
+			return false
+		}
+		i += from
+		before, _ := utf8.DecodeLastRuneInString(text[:i])
+		after, _ := utf8.DecodeRuneInString(text[i+len(v):])
+		if (i == 0 || !isWordRune(before) || isCJK(before)) && (i+len(v) == len(text) || !isWordRune(after) || isCJK(after)) {
+			return true
+		}
+		from = i + 1
+	}
 }
 
 // ---------------- 访问计数：读路径只记内存，consolidate / 定时回写 ----------------

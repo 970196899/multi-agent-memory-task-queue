@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -19,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"l5mem/internal/agent"
 	"l5mem/internal/client"
 	"l5mem/internal/server"
 	"l5mem/internal/store"
@@ -45,18 +47,37 @@ const usage = `L5 记忆库 %s
   l5 get <id>      l5 history <id|主题>      l5 relate <id> [-n 8]
   l5 due [--days 0]       到期该核对的      l5 tags [-n 50]      l5 stats
   l5 mind [-n 12]         心头在想什么：最近最常被写、被引用、被想起的标签（越近越重，大词单列）
+  l5 person <名字>        人物画像：性格、行事规律、下一步预判，加上他的承诺、最近言行、常一起出现的人（别名也认）
+  l5 persons [-n 50]      有画像的人物
   l5 links [--days 7] [--min 2] [--prior 0] [-n 10]   新冒出来的连接：最近一起出现、以前没一起出现过的两个标签
+  l5 wander <#id|话题> [--steps 6] [--paths 3] [--greedy] [--seed N]   漫游：顺着思路发散联想，打印几条路线和每一步的理由
+
+标签关系（联想、漫游顺着走；搜上位词会带出下位词）：
+  l5 link "RTX 5090" 显卡 is_a        关系：similar 近似 / is_a 是一种 / part_of 是一部分 / cause 导致 / opposite 对立
+  l5 link ls [标签]                   l5 link rm "RTX 5090" 显卡 [is_a]
 
 同义词（检索时一起查）：
   l5 alias add 英伟达 NVIDIA NVDA      l5 alias ls      l5 alias rm NVDA      l5 alias load deploy/aliases.txt
+
+给智能体用（Claude、GPT、DeepSeek 等，详见 docs/AGENTS.md）：
+  l5 mcp                  以 MCP（stdio）方式运行，供 Claude Desktop / Claude Code / Cursor / Codex 等启动
+  l5 tools [--openapi 地址]  打印 OpenAI 函数调用格式的工具定义（加 --openapi 打印 OpenAPI 3.1 文档）
+
+体检（全库翻页扫、就地补标签；详见 docs/AGENTS.md「体检」）：
+  l5 quality                          全库有哪些毛病、各多少条、谁写得薄
+  l5 scan [--issue any|无标签|标签少|无主题|正文太短|无出处|到期未核] [--max-tags 1] [--writer 写入者] [--tag 标签]
+          [-k 类型] [--topic 主题前缀] [--since 30d] [--history] [-n 200] [--after 游标] [--all] [--jsonl] [--full]
+          按编号从小到大翻页；--all 一直翻到底；--jsonl 每条一行 JSON（自己再筛）
+  l5 retag <id> [--add 标签1,标签2] [--remove 标签]     就地改标签（不产生新版本，改动留痕）
+  l5 retag --file 改动.jsonl          批量：每行 {"id":1,"add":["a"],"remove":["b"]}
 
 维护：
   l5 consolidate | doctor | repair | reclassify | watch
   l5 metrics [--since-last] [--hours 24]
   l5 export > 备份.jsonl      l5 import 备份.jsonl      l5 import-sqlite 旧库.db（只能在服务器本机）
 
-通用：--json 输出原始 JSON。连接：默认本机 socket %s；远程用 L5_URL=http://192.168.1.158:9110 和 L5_TOKEN；
-      L5_CALLER=机器人名 用来在使用日报里区分是谁在用。
+通用：--json 输出原始 JSON。连接：默认本机 socket %s；远程用 L5_URL=http://192.168.1.158:9110 和 L5_TOKEN
+      （经 158 的 Nginx 还要 L5_E5_KEY=E5 的 API Key）；L5_CALLER=机器人名 用来在使用日报里区分是谁在用。
 `
 
 func main() {
@@ -74,10 +95,49 @@ func main() {
 		serve(args[1:])
 		return
 	}
+	if args[0] == "mcp" {
+		c := client.New()
+		if os.Getenv("L5_CALLER") == "" {
+			c.Caller = "mcp"
+		}
+		m := &agent.MCP{B: stdioBackend{c}, Version: version, CanWrite: c.CanWrite()}
+		if err := m.ServeStdio(os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "错误："+err.Error())
+			os.Exit(1)
+		}
+		return
+	}
+	if args[0] == "tools" {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetEscapeHTML(false)
+		enc.SetIndent("", "  ")
+		if len(args) > 2 && args[1] == "--openapi" {
+			enc.Encode(agent.OpenAPI(args[2], version))
+		} else {
+			enc.Encode(agent.OpenAITools(false))
+		}
+		return
+	}
 	if err := runClient(args); err != nil {
 		fmt.Fprintln(os.Stderr, "错误："+err.Error())
 		os.Exit(1)
 	}
+}
+
+// stdioBackend：`l5 mcp` 用本机 socket 或 L5_URL 调服务端。
+type stdioBackend struct{ c *client.Client }
+
+func (b stdioBackend) Call(op string, args map[string]any) (json.RawMessage, error) {
+	var raw json.RawMessage
+	err := b.c.Call(op, nil, args, &raw)
+	var ae *client.APIError
+	if errors.As(err, &ae) && ae.Code == 401 {
+		if strings.Contains(ae.Msg, "E5") {
+			return nil, fmt.Errorf("158 网关拒绝访问：请配置 L5_E5_KEY（E5 的 API Key）")
+		}
+		return nil, agent.ErrUnauthorized
+	}
+	return raw, err
 }
 
 // ---------------- 参数解析：位置参数 + 任意位置的 --flag 值 ----------------
@@ -87,7 +147,7 @@ type argv struct {
 	flags map[string]string
 }
 
-var boolFlags = map[string]bool{"json": true, "history": true, "explain": true, "unverified": true, "since-last": true, "no-fold": true}
+var boolFlags = map[string]bool{"json": true, "history": true, "explain": true, "unverified": true, "since-last": true, "no-fold": true, "greedy": true}
 var short = map[string]string{"k": "kind", "t": "tags", "s": "source", "n": "limit"}
 
 func parse(args []string) argv {
@@ -343,6 +403,55 @@ func runClient(args []string) error {
 		q.Set("limit", a.get("limit", "50"))
 	case "mind":
 		q.Set("limit", a.get("limit", "12"))
+	case "wander":
+		if len(a.pos) == 0 {
+			return fmt.Errorf("用法：l5 wander <id|话题> [--steps 6] [--paths 3] [--greedy] [--seed N]")
+		}
+		// 「#123」或 --id 才当编号：5090、4090 这种型号是话题，不是编号
+		if id, err := strconv.ParseInt(strings.TrimPrefix(a.pos[0], "#"), 10, 64); err == nil && len(a.pos) == 1 && strings.HasPrefix(a.pos[0], "#") {
+			q.Set("id", fmt.Sprint(id))
+		} else if v := a.get("id", ""); v != "" {
+			q.Set("id", v)
+		} else {
+			q.Set("q", strings.Join(a.pos, " "))
+		}
+		q.Set("steps", a.get("steps", "6"))
+		q.Set("paths", a.get("paths", "3"))
+		if a.has("greedy") {
+			q.Set("greedy", "1")
+		}
+		if v := a.get("seed", ""); v != "" {
+			q.Set("seed", v)
+		}
+	case "link":
+		switch {
+		case len(a.pos) == 0 || a.pos[0] == "ls":
+			op = "tag_links"
+			if len(a.pos) > 1 {
+				q.Set("tag", a.pos[1])
+			}
+			q.Set("limit", a.get("limit", "200"))
+		case a.pos[0] == "rm" && len(a.pos) >= 3:
+			op = "tag_link"
+			rel := ""
+			if len(a.pos) > 3 {
+				rel = a.pos[3]
+			}
+			body = map[string]any{"a": a.pos[1], "b": a.pos[2], "rel": rel, "unlink": true}
+		case len(a.pos) == 3:
+			op = "tag_link"
+			body = map[string]any{"a": a.pos[0], "b": a.pos[1], "rel": a.pos[2]}
+		default:
+			return fmt.Errorf("用法：l5 link <a> <b> <similar|is_a|part_of|cause|opposite>；l5 link ls [标签]；l5 link rm <a> <b> [关系]")
+		}
+	case "person":
+		if len(a.pos) == 0 {
+			return fmt.Errorf("用法：l5 person <名字或别名>")
+		}
+		q.Set("name", strings.Join(a.pos, " "))
+		q.Set("limit", a.get("limit", "12"))
+	case "persons":
+		q.Set("limit", a.get("limit", "50"))
 	case "links":
 		q.Set("days", a.get("days", "7"))
 		q.Set("min", a.get("min", "2"))
@@ -356,6 +465,11 @@ func runClient(args []string) error {
 			q.Set("since_last", "1")
 		}
 		q.Set("since_hours", a.get("hours", "24"))
+	case "scan":
+		return scanCmd(c, a)
+	case "retag":
+		return retagCmd(c, a)
+	case "quality":
 	case "export":
 		return c.Call("export", nil, nil, os.Stdout)
 	case "import":
@@ -424,6 +538,24 @@ func line(e *store.Entry) string {
 
 func pretty(op string, raw json.RawMessage, d time.Duration) error {
 	switch op {
+	case "quality":
+		var r store.QualityReport
+		json.Unmarshal(raw, &r)
+		fmt.Printf("有效记忆 %d 条，没毛病的 %d 条（%.0f%%），用时 %.0f ms\n", r.Total, r.Clean, pct(r.Clean, r.Total), r.Ms)
+		for _, k := range store.AllIssues {
+			if n := r.Issues[k]; n > 0 {
+				fmt.Printf("  %-6s %6d 条   查看：l5 scan --issue %s\n", k, n, k)
+			}
+		}
+		if len(r.ByCaller) > 0 {
+			fmt.Println("按写入者（标签薄 = 无标签 + 标签少）：")
+			for i, c := range r.ByCaller {
+				if i >= 10 {
+					break
+				}
+				fmt.Printf("  %-20s 共 %6d 条，标签薄 %6d（%.0f%%），正文太短 %d\n", c.Caller, c.Total, c.ThinTags, pct(c.ThinTags, c.Total), c.Short)
+			}
+		}
 	case "add":
 		var r store.AddResult
 		json.Unmarshal(raw, &r)
@@ -534,6 +666,19 @@ func pretty(op string, raw json.RawMessage, d time.Duration) error {
 		for _, t := range r.Tags {
 			fmt.Printf("%6d  %s\n", t.Count, t.Tag)
 		}
+	case "person", "persons", "wander", "tag_link":
+		fmt.Println(agent.Format(op, raw))
+	case "tag_links":
+		var r struct {
+			Links []store.TagLink `json:"links"`
+		}
+		json.Unmarshal(raw, &r)
+		if len(r.Links) == 0 {
+			fmt.Println("还没有标签关系。")
+		}
+		for _, l := range r.Links {
+			fmt.Printf("%s   (%s)   %s %s\n", l.Phrase, l.Rel, l.Created, l.Caller)
+		}
 	case "mind":
 		var r store.MindResult
 		json.Unmarshal(raw, &r)
@@ -577,4 +722,127 @@ func pretty(op string, raw json.RawMessage, d time.Duration) error {
 		fmt.Println(string(b))
 	}
 	return nil
+}
+
+// ---------------- 体检 ----------------
+
+func scanCmd(c *client.Client, a argv) error {
+	q := url.Values{}
+	for flag, key := range map[string]string{"issue": "issue", "max-tags": "max_tags", "writer": "writer", "tag": "tag", "kind": "kind",
+		"topic": "topic_prefix", "since": "since", "until": "until", "limit": "limit"} {
+		if v := a.get(flag, ""); v != "" {
+			q.Set(key, v)
+		}
+	}
+	if a.has("history") {
+		q.Set("history", "1")
+	}
+	jsonl := a.has("jsonl") || a.has("json")
+	if a.has("full") || jsonl {
+		q.Set("full", "1")
+	}
+	after := a.get("after", "0")
+	total, scanned := 0, 0
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+	for {
+		q.Set("after", after)
+		var r struct {
+			Items []struct {
+				store.Entry
+				Issues   []string `json:"issues"`
+				RealTags int      `json:"real_tags"`
+			} `json:"items"`
+			Next    int64 `json:"next"`
+			Scanned int   `json:"scanned"`
+		}
+		if err := c.Call("scan", q, nil, &r); err != nil {
+			return err
+		}
+		scanned += r.Scanned
+		for i := range r.Items {
+			it := &r.Items[i]
+			total++
+			if jsonl {
+				enc.Encode(it)
+				continue
+			}
+			iss := ""
+			if len(it.Issues) > 0 {
+				iss = "  【" + strings.Join(it.Issues, "、") + "】"
+			}
+			fmt.Println(line(&it.Entry) + iss)
+		}
+		if r.Next == 0 {
+			if !jsonl {
+				fmt.Fprintf(os.Stderr, "共 %d 条（翻过 %d 条），已到底。\n", total, scanned)
+			}
+			return nil
+		}
+		after = fmt.Sprint(r.Next)
+		if !a.has("all") {
+			fmt.Fprintf(os.Stderr, "本页 %d 条（翻过 %d 条）。下一页：--after %s（或加 --all 一直翻到底）\n", len(r.Items), r.Scanned, after)
+			return nil
+		}
+	}
+}
+
+func retagCmd(c *client.Client, a argv) error {
+	var edits []map[string]any
+	if f := a.get("file", ""); f != "" {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			return err
+		}
+		for i, ln := range strings.Split(string(b), "\n") {
+			if ln = strings.TrimSpace(ln); ln == "" {
+				continue
+			}
+			var e map[string]any
+			if err := json.Unmarshal([]byte(ln), &e); err != nil {
+				return fmt.Errorf("第 %d 行不是合法 JSON：%v", i+1, err)
+			}
+			edits = append(edits, e)
+		}
+	} else {
+		id, err := a.id(0)
+		if err != nil {
+			return fmt.Errorf("用法：l5 retag <id> --add 标签1,标签2 [--remove 标签]；批量：l5 retag --file 改动.jsonl")
+		}
+		split := func(s string) []string {
+			return strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == '，' })
+		}
+		edits = append(edits, map[string]any{"id": id, "add": split(a.get("add", "")), "remove": split(a.get("remove", ""))})
+	}
+	changed, failed := 0, 0
+	for i := 0; i < len(edits); i += 500 {
+		j := min(i+500, len(edits))
+		var r struct {
+			Results []store.RetagResult `json:"results"`
+		}
+		if err := c.Call("retag", nil, map[string]any{"edits": edits[i:j]}, &r); err != nil {
+			return err
+		}
+		for _, x := range r.Results {
+			switch {
+			case x.Error != "":
+				failed++
+				fmt.Fprintf(os.Stderr, "#%d 没改成：%s\n", x.ID, x.Error)
+			case x.Changed:
+				changed++
+				if len(edits) <= 20 {
+					fmt.Printf("#%d → #%s\n", x.ID, strings.Join(x.Tags, " #"))
+				}
+			}
+		}
+	}
+	fmt.Printf("改了 %d 条，没变化 %d 条，失败 %d 条\n", changed, len(edits)-changed-failed, failed)
+	return nil
+}
+
+func pct(a, b int) float64 {
+	if b == 0 {
+		return 0
+	}
+	return float64(a) * 100 / float64(b)
 }

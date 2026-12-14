@@ -19,6 +19,7 @@ type Client struct {
 	base   string
 	hc     *http.Client
 	token  string
+	e5key  string // 经 158 的 Nginx 访问时要带的 X-E5-API-Key
 	Caller string
 	Via    string
 }
@@ -38,7 +39,7 @@ func New() *Client {
 		h, _ := os.Hostname()
 		caller = env("USER", "cli") + "@" + h
 	}
-	c := &Client{token: os.Getenv("L5_TOKEN"), Caller: caller}
+	c := &Client{token: os.Getenv("L5_TOKEN"), e5key: os.Getenv("L5_E5_KEY"), Caller: caller}
 	sock := env("L5_SOCKET", DefaultSocket)
 	if u := os.Getenv("L5_URL"); u == "" {
 		if fi, err := os.Stat(sock); err == nil && fi.Mode()&os.ModeSocket != 0 {
@@ -57,6 +58,9 @@ func New() *Client {
 	c.hc = &http.Client{Timeout: 10 * time.Minute}
 	return c
 }
+
+// CanWrite 走本机 socket（免令牌）或配了令牌时为 true。
+func (c *Client) CanWrite() bool { return strings.HasPrefix(c.Via, "socket") || c.token != "" }
 
 type APIError struct {
 	Code int
@@ -97,6 +101,9 @@ func (c *Client) Call(op string, query url.Values, body any, out any) error {
 	req.Header.Set("X-L5-Caller", c.Caller)
 	if c.token != "" {
 		req.Header.Set("X-L5-Token", c.token)
+	}
+	if c.e5key != "" {
+		req.Header.Set("X-E5-API-Key", c.e5key)
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {

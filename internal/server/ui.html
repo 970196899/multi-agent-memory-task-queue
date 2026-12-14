@@ -40,6 +40,9 @@ main{max-width:1180px;margin:0 auto;padding:28px}
 .body{font:15px/1.8 var(--serif);color:var(--ink2);margin-top:2px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 .foot{margin-top:6px;display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;font-size:12px;color:var(--muted)}
 .tag{display:inline-block;padding:0 8px;border-radius:10px;background:#eef0ec;color:var(--ink2);font-size:12px;line-height:20px}
+a.tag{text-decoration:none;cursor:pointer}a.tag:hover{background:var(--tint);color:var(--accent)}
+.tagf{display:inline-flex;align-items:center;gap:6px;margin-right:8px;padding:0 4px 0 10px;border-radius:10px;background:var(--tint);color:var(--accent);font-size:13px;line-height:22px}
+.tagf button{border:0;background:none;color:inherit;font-size:15px;line-height:1;cursor:pointer;padding:0 4px}
 .tag.a{background:var(--tint);color:var(--accent)}.tag.w{background:var(--ambert);color:var(--amber)}.tag.b{background:var(--sealt);color:var(--seal)}
 .score{font:12px var(--mono);color:var(--muted)}
 .ex{font:11.5px/1.6 var(--mono);color:var(--muted);margin-top:4px}
@@ -74,6 +77,7 @@ td.n{font-variant-numeric:tabular-nums;text-align:right}
     <button role="tab" data-tab="search" aria-selected="true">检索</button>
     <button role="tab" data-tab="due">待核对</button>
     <button role="tab" data-tab="mind">心头</button>
+    <button role="tab" data-tab="people">人物</button>
     <button role="tab" data-tab="tags">标签</button>
     <button role="tab" data-tab="stats">运行状态</button>
   </nav>
@@ -95,6 +99,7 @@ td.n{font-variant-numeric:tabular-nums;text-align:right}
   </section>
   <section id="tab-due" hidden><div class="list" id="due"></div></section>
   <section id="tab-mind" hidden><div id="mind"></div></section>
+  <section id="tab-people" hidden><div class="grid"><div class="list" id="people"></div><aside id="person"><p class="empty" style="padding:0;margin:0">点一个人，看他的画像、承诺和预判、最近的言行。</p></aside></div></section>
   <section id="tab-tags" hidden><div class="tagcloud" id="tags"></div></section>
   <section id="tab-stats" hidden><div id="stats"></div></section>
 </main>
@@ -109,32 +114,36 @@ function foot(e){const t=[];t.push(`<span class="tag ${e.volatility==="volatile"
   if(!e.active)t.push(`<span class="tag b">${e.superseded_by?"已被 #"+e.superseded_by+" 取代":"已撤回"}</span>`);
   if(e.stale)t.push(`<span class="tag w">该核对了${e.overdue_days?"（逾期 "+e.overdue_days+" 天）":""}</span>`);
   if(!e.verified)t.push(`<span class="tag w">未核实</span>`);
-  (e.tags||[]).forEach(g=>t.push(`<span class="tag">${esc(g)}</span>`));
+  (e.tags||[]).forEach(g=>t.push(`<a href="#" class="tag" data-tag="${esc(g)}" title="看这个标签下的全部记忆">${esc(g)}</a>`));
   t.push(`<span>#${e.id}</span><span>${esc(e.created_at.slice(0,10))}</span>`);if(e.source)t.push(`<span>${esc(e.source.slice(0,40))}</span>`);return t.join("")}
 function rowHTML(e,extra){return `<div class="row" data-id="${e.id}"><div class="kind ${e.kind}">${KL[e.kind]||e.kind}</div><div style="min-width:0">
   <div class="topic">${esc(e.topic||"（无主题）")}</div><div class="body">${esc(e.body)}</div><div class="foot">${foot(e)}${extra||""}</div></div></div>`}
-let timer;
-async function search(){const q=$("#q").value.trim();try{const r=await api("search",{q,kind:$("#kind").value,history:$("#hist").checked?1:"",explain:$("#explain").checked?1:"",limit:30});
-  $("#meta").textContent=`${r.hits.length} 条${r.candidates>r.hits.length?"（候选 "+r.candidates+"）":""}，${r.ms} ms${r.cached?"（缓存）":""}${r.routes&&r.routes.length?"，检索路："+r.routes.join(" / "):""}${r.hub_tags&&r.hub_tags.length?"，太泛已放弃的标签："+r.hub_tags.join("、"):""}${r.expanded&&r.expanded.length?"，同义写法一起查了："+r.expanded.join("、"):""}${r.folded?"，"+r.folded+" 条近似重复挪到了后面":""}`;
-  $("#list").innerHTML=r.hits.length?r.hits.map(h=>rowHTML(h,`<span class="score">${h.score.toFixed(3)}</span>`+(h.explain?`<div class="ex" style="flex-basis:100%">相关 ${h.explain.lex} · 邻近 ${h.explain.proximity} · 新鲜 ${h.explain.recency} · 重要 ${h.explain.importance}${h.explain.tag_boost?" · 标签 +"+h.explain.tag_boost:""} · 命中路 ${Object.entries(h.explain.routes||{}).map(([k,v])=>k+"#"+v).join(" ")}</div>`:""))).join(""):`<p class="empty">${q?"没有找到。换个说法，或者用更短的词试试。":"还没有记忆。"}</p>`}
+let timer,curTag="";
+function byTag(tag){curTag=tag;$("#q").value="";tab("search");search();
+  try{const u=new URL(location.href);u.searchParams.delete("q");u.searchParams.delete("id");tag?u.searchParams.set("tag",tag):u.searchParams.delete("tag");history.replaceState(null,"",u)}catch(_){}}
+async function search(){const q=$("#q").value.trim();try{const r=await api("search",{q,tag:curTag,kind:$("#kind").value,history:$("#hist").checked?1:"",explain:$("#explain").checked?1:"",limit:curTag&&!q?200:30});
+  const chip=curTag?`<span class="tagf">标签：${esc(curTag)}<button type="button" id="untag" title="去掉标签筛选" aria-label="去掉标签筛选">×</button></span>${q?"在这个标签里搜，":"这个标签下最新的在前，"}`:"";
+  $("#meta").innerHTML=chip+esc(`${r.hits.length} 条${r.candidates>r.hits.length?"（候选 "+r.candidates+"）":""}，${r.ms} ms${r.cached?"（缓存）":""}${r.routes&&r.routes.length?"，检索路："+r.routes.join(" / "):""}${r.hub_tags&&r.hub_tags.length?"，太泛已放弃的标签："+r.hub_tags.join("、"):""}${r.expanded&&r.expanded.length?"，同义写法一起查了："+r.expanded.join("、"):""}${r.folded?"，"+r.folded+" 条近似重复挪到了后面":""}`);
+  $("#list").innerHTML=r.hits.length?r.hits.map(h=>rowHTML(h,`<span class="score">${h.score.toFixed(3)}</span>`+(h.explain?`<div class="ex" style="flex-basis:100%">相关 ${h.explain.lex} · 邻近 ${h.explain.proximity} · 新鲜 ${h.explain.recency} · 重要 ${h.explain.importance}${h.explain.tag_boost?" · 标签 +"+h.explain.tag_boost:""} · 命中路 ${Object.entries(h.explain.routes||{}).map(([k,v])=>k+"#"+v).join(" ")}</div>`:""))).join(""):`<p class="empty">${curTag?"这个标签下"+(q?"没有匹配的记忆。":"没有有效的记忆（勾上「含已取代」看看历史）。"):q?"没有找到。换个说法，或者用更短的词试试。":"还没有记忆。"}</p>`}
   catch(e){$("#list").innerHTML=`<p class="empty">检索失败：${esc(e.message)}</p>`}}
 async function show(id){document.querySelectorAll(".row").forEach(r=>r.classList.toggle("sel",+r.dataset.id===id));
   const [e,h,rel]=await Promise.all([api("get",{id}),api("history",{id}),api("relate",{id,limit:6}).catch(()=>({entries:[]}))]);
   const chain=(h.entries||[]).length>1?`<h3>取代链</h3><ul class="chain">${h.entries.map(x=>`<li class="${x.id===id?"cur":""} ${x.active?"":"old"}"><a href="#" data-go="${x.id}">#${x.id}</a> ${esc(x.created_at.slice(0,10))} ${esc(x.body.slice(0,60))}</li>`).join("")}</ul>`:"";
-  const related=(rel.entries||[]).length?`<h3>相关记忆 <span style="font-weight:400;color:var(--muted)">按共享的稀有标签</span></h3>${rel.entries.map(x=>`<div style="margin:0 0 8px;font-size:13px"><a href="#" data-go="${x.id}">${esc(x.topic||"#"+x.id)}</a> <span style="color:var(--muted)">${x.hop===2?"经由 #"+x.via+"，":""}共享：${esc(x.shared.join("、"))}</span></div>`).join("")}`:"";
+  const related=(rel.entries||[]).length?`<h3>相关记忆 <span style="font-weight:400;color:var(--muted)">按共享的稀有标签</span></h3>${rel.entries.map(x=>`<div style="margin:0 0 8px;font-size:13px"><a href="#" data-go="${x.id}">${esc(x.topic||"#"+x.id)}</a> <span style="color:var(--muted)">${x.hop===2?"经由 #"+x.via+"，":""}共享：${x.shared.map(g=>`<a href="#" data-tag="${esc(g)}" title="看这个标签下的全部记忆">${esc(g)}</a>`).join("、")}</span></div>`).join("")}`:"";
   $("#detail").innerHTML=`<h2>${esc(e.topic||"#"+e.id)}</h2><div class="foot">${foot(e)}</div><div class="full">${esc(e.body)}</div>
   <dl><dt>类型</dt><dd>${KL[e.kind]||e.kind}</dd><dt>写入者</dt><dd>${esc(e.caller||"-")}</dd><dt>出处</dt><dd>${/^https?:/.test(e.source)?`<a href="${esc(e.source)}" target="_blank" rel="noopener">${esc(e.source)}</a>`:esc(e.source||"-")}</dd>
   <dt>生命周期</dt><dd>${VL[e.volatility]}${e.recheck_epoch?"，"+new Date(e.recheck_epoch*1000).toLocaleDateString("zh-CN")+" 前要核对":"，不用核对"}</dd>
   <dt>上次核对</dt><dd>${e.last_verified_at?esc(e.last_verified_at+" "+(e.last_verified_by||"")+" "+(e.last_verified_note||"")):"-"}</dd><dt>被用过</dt><dd>${e.use_count} 次</dd></dl>${chain}${related}`}
-document.addEventListener("click",ev=>{const g=ev.target.closest("[data-go]");if(g){ev.preventDefault();tab("search");show(+g.dataset.go);return}
-  const r=ev.target.closest(".row");if(r&&r.closest("#list"))show(+r.dataset.id);
-  const t=ev.target.closest("[data-tag]");if(t){ev.preventDefault();$("#q").value=t.dataset.tag;tab("search");search()}});
+document.addEventListener("click",ev=>{if(ev.target.closest("#untag")){byTag("");return}
+  const t=ev.target.closest("[data-tag]");if(t){ev.preventDefault();byTag(t.dataset.tag);return}
+  const g=ev.target.closest("[data-go]");if(g){ev.preventDefault();tab("search");show(+g.dataset.go);return}
+  const r=ev.target.closest(".row");if(r&&r.closest("#list"))show(+r.dataset.id)});
 $("#f").addEventListener("submit",e=>{e.preventDefault();search()});
 $("#q").addEventListener("input",()=>{clearTimeout(timer);timer=setTimeout(search,180)});
 ["#kind","#hist","#explain"].forEach(s=>$(s).addEventListener("change",search));
 function tab(name){document.querySelectorAll("nav button").forEach(b=>b.setAttribute("aria-selected",b.dataset.tab===name));
   document.querySelectorAll("main>section").forEach(s=>s.hidden=s.id!=="tab-"+name);
-  if(name==="due")loadDue();if(name==="tags")loadTags();if(name==="mind")loadMind();if(name==="stats")loadStats()}
+  if(name==="due")loadDue();if(name==="tags")loadTags();if(name==="mind")loadMind();if(name==="people")loadPeople();if(name==="stats")loadStats()}
 document.querySelectorAll("nav button").forEach(b=>b.addEventListener("click",()=>tab(b.dataset.tab)));
 async function loadDue(){const r=await api("due",{days:7,limit:200});$("#due").innerHTML=r.entries&&r.entries.length?r.entries.map(e=>rowHTML(e)).join(""):`<p class="empty">7 天内没有要核对的记忆。</p>`}
 async function loadTags(){const r=await api("tags",{limit:300});const max=Math.max(1,...(r.tags||[]).map(t=>t.count));
@@ -147,6 +156,19 @@ async function loadMind(){const[m,l]=await Promise.all([api("mind",{limit:16}),a
   h+=`<h3 style="margin:24px 0 8px">新冒出来的连接 <small style="color:var(--muted)">最近 7 天一起出现、以前从没一起出现过</small></h3>`;
   h+=(l.links||[]).length?`<table><tr><th>两个话题</th><th style="text-align:right">一起出现</th><th style="text-align:right">PMI</th><th>哪几条</th></tr>${l.links.map(x=>`<tr><td><a href="#" data-tag="${esc(x.a)}">${esc(x.a)}</a> ⟷ <a href="#" data-tag="${esc(x.b)}">${esc(x.b)}</a></td><td class="n">${x.count}</td><td class="n">${x.pmi.toFixed(2)}</td><td>${(x.entries||[]).map(b=>`<a href="#" data-go="${b.id}">#${b.id} ${esc(b.topic)}</a>`).join("<br>")}</td></tr>`).join("")}</table>`:`<p class="empty">这周没有新冒出来的连接。</p>`;
   $("#mind").innerHTML=h}
+async function loadPeople(){const r=await api("persons",{limit:200});
+  $("#people").innerHTML=(r.persons||[]).length?r.persons.map(p=>`<div class="row" data-person="${esc(p.name)}"><b>${esc(p.name)}</b>${p.aliases&&p.aliases.length?` <span style="color:var(--muted)">${esc(p.aliases.join("、"))}</span>`:""}<div style="font-size:13px">${esc(p.summary)}</div><div class="foot">${esc(p.updated.slice(0,10))} 更新${p.open?`，${p.open} 条预判待见分晓`:""}</div></div>`).join(""):`<p class="empty">还没有人物画像。InfoCollector 从新闻里收录能影响局势的人物，出现够了次数就会画像。</p>`}
+async function showPerson(name){document.querySelectorAll("#people .row").forEach(r=>r.classList.toggle("sel",r.dataset.person===name));
+  const c=await api("person",{name,limit:15});
+  const st=e=>e.superseded_by||e.valid_to?"落空":(e.verified&&e.last_verified_at?"应验":"待见分晓");
+  let h=`<h2>${esc(c.name)}</h2>${c.aliases.length?`<div class="foot">也叫：${esc(c.aliases.join("、"))}</div>`:""}`;
+  h+=c.profile?`<div class="full">${esc(c.profile.body)}</div><div class="foot"><a href="#" data-go="${c.profile.id}">#${c.profile.id}</a> ${esc(c.profile.created_at.slice(0,10))} 更新（推断）</div>`:`<p class="empty">还没有画像。</p>`;
+  if((c.calls||[]).length)h+=`<h3>承诺和预判</h3>${c.calls.map(e=>`<div style="margin:0 0 6px;font-size:13px"><a href="#" data-go="${e.id}">${esc(e.topic.split("/").slice(2).join("/"))}</a> <span style="color:var(--muted)">${esc(e.created_at.slice(0,10))}，${st(e)}</span></div>`).join("")}`;
+  if((c.mentions||[]).length)h+=`<h3>最近的言行和相关事件</h3>${c.mentions.map(e=>`<div style="margin:0 0 6px;font-size:13px"><a href="#" data-go="${e.id}">${esc(e.topic)}</a> <span style="color:var(--muted)">${esc(e.created_at.slice(0,10))}</span></div>`).join("")}`;
+  if((c.related||[]).length)h+=`<h3>常一起出现的人</h3><p>${c.related.map(p=>`<a href="#" data-person-go="${esc(p.name)}">${esc(p.name)}</a>（${p.count}）`).join("、")}</p>`;
+  $("#person").innerHTML=h}
+document.addEventListener("click",ev=>{const p=ev.target.closest("[data-person]");if(p){showPerson(p.dataset.person);return}
+  const g=ev.target.closest("[data-person-go]");if(g){ev.preventDefault();showPerson(g.dataset.personGo)}});
 async function loadStats(){const[s,m]=await Promise.all([api("stats"),api("metrics",{since_hours:72}).catch(()=>null)]);
   const card=(n,l)=>`<div class="card"><b>${n}</b><span>${l}</span></div>`;
   let h=`<div class="cards">${card(s.active,"有效记忆")}${card(s.superseded,"已被取代")}${card(s.tags,"标签")}${card(s.due,"该核对了")}${card(s.overdue_7d,"逾期 7 天以上")}${card((s.db_bytes/1048576).toFixed(1)+" MB","库文件")}</div>`;
@@ -156,7 +178,7 @@ async function loadStats(){const[s,m]=await Promise.all([api("stats"),api("metri
     h+=rows.length?`<table><tr><th>谁在用</th><th>命令</th><th style="text-align:right">次数</th><th style="text-align:right">p50 / p95 ms</th></tr>${rows.join("")}</table>`:`<p class="empty">近 72 小时没有使用记录。</p>`}
   $("#stats").innerHTML=h}
 search();
-{const p=new URLSearchParams(location.search),id=+p.get("id"),q=p.get("q");if(q){$("#q").value=q;search()}if(id)show(id).catch(()=>{});if(p.get("tab"))tab(p.get("tab"));}
+{const p=new URLSearchParams(location.search),id=+p.get("id"),q=p.get("q");if(p.get("tag")){curTag=p.get("tag")}if(q){$("#q").value=q}if(q||curTag)search();if(id)show(id).catch(()=>{});if(p.get("tab"))tab(p.get("tab"));if(p.get("person")){tab("people");showPerson(p.get("person")).catch(()=>{})}}
 </script>
 </body>
 </html>

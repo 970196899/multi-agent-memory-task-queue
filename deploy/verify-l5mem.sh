@@ -10,6 +10,11 @@ ss -ltn 'sport = :9110' | grep -q LISTEN && ok "9110 由 nginx 监听" || bad "9
 sudo -n test -S /run/l5mem/l5.sock 2>/dev/null && ok "socket /run/l5mem/l5.sock" || echo "  · socket 检查跳过（需要 sudo；看下面 InfoCollector 能不能写入即可）"
 c=$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:19110/api/v1/search?q=%E6%B5%8B%E8%AF%95&caller=watchdog")
 [ "$c" = 200 ] && ok "检索接口 200" || bad "检索接口 $c"
+echo "  · 版本：$(/usr/local/bin/l5 version 2>/dev/null)"
+c=$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:19110/api/v1/persons?limit=1&caller=watchdog")
+[ "$c" = 200 ] && ok "人物画像接口 200" || bad "人物画像接口 $c（还是旧版本？）"
+n=$(curl -sS --max-time 5 "http://127.0.0.1:19110/api/tools.json" | grep -o '"name":"memory_[a-z_]*"' | sort -u | wc -l)
+[ "$n" -ge 12 ] && ok "智能体工具 $n 个（含 memory_person / memory_persons）" || bad "智能体工具只有 $n 个（应为 12）"
 sudo -n -u l5mem /usr/local/bin/l5 doctor >/dev/null 2>&1 && ok "体检通过" || echo "  · 体检跳过（需要 sudo）"
 tail -n 3 /srv/e5-logs/l5mem/l5mem.log 2>/dev/null | sed 's/^/    /'
 exit $fail
